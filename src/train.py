@@ -137,7 +137,7 @@ def train(
     device,
     metric=None, 
     valid_loader=None,
-    schedule=None,
+    scheduler=None,
     warmup_schedule=None,
     pad_id=0,
     config=None,
@@ -152,6 +152,7 @@ def train(
         config=config
     )
 
+    global_steps = 0
     best_eval = torch.inf  
     patience_limit = 3
     patience_counter = 0
@@ -168,6 +169,8 @@ def train(
             data_loader, desc=f'EPOCH: {epoch+1}/{epochs}'
         )
 
+
+        print(f'Learning Rate inicial na {epoch}ª epoch: {optimizer.param_groups[0]['lr']}')
         for input, target in progress:
             src_ids = input.src_ids.to(device)
             tgt_ids = input.tgt_ids.to(device)
@@ -187,9 +190,17 @@ def train(
 
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0) 
-            optimizer.step()
 
+            if scheduler is not None and global_steps >= warmup_schedule.total_iters:
+                scheduler.step()
+
+            optimizer.step()
             optimizer.zero_grad()
+
+            global_steps += 1
+
+            if warmup_schedule is not None and global_steps < warmup_schedule.total_iters:
+                warmup_schedule.step()
 
             progress.set_postfix(
                 loss=f'{loss.item():.2f}'
@@ -199,10 +210,10 @@ def train(
                 'train_loss': loss.item()
             })
 
-
+        print(f'Learning Rate final na {epoch}ª epoch: {optimizer.param_groups[0]['lr']}')
 
         model.eval()
-        if bleu_eval or (epoch == epochs): #calculo sempre o bleu na útlima epoca
+        if bleu_eval: #calculo sempre o bleu na útlima epoca
             if n_gram is None:
                 raise ValueError('bleu_eval=True não é suportado com n_gram=None')
             bleu_score = eval_bleu(
@@ -215,8 +226,7 @@ def train(
             wandb.log({'bleu': bleu_score})
         
         val_score, ppl = eval_loss(
-            model=model, 
-            metric=metric, 
+            model=model,  
             valid_loader=valid_loader,
             criterion=criterion,
             pad_id=pad_id,
