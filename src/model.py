@@ -577,8 +577,8 @@ class Transformer(nn.Module):
         num_heads: int = 8,
         num_encoder_layers: int = 6,
         num_decoder_layers: int = 6,
+        dropout: float = 0.1,
         device: torch.device | None = None,
-        dropout: float = 0.1
     ):
     
         super().__init__()

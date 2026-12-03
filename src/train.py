@@ -1,22 +1,72 @@
+from datetime import datetime
+import math 
 import torch
 import torch.nn as nn
 from tqdm import tqdm
+from pathlib import Path
+from torchmetrics import BLEUScore
 import tokenizers
+import wandb
+from zoneinfo import ZoneInfo
 
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 tokenizer = tokenizers.Tokenizer.from_file(
-    path = '../data/tokenizer/en-pt-cased-pont.json'
+    str(PROJECT_ROOT / "data" / "tokenizer"/ "en-pt-cased-pont.json")
 )
 
-#avaliação utilizando o torchmetris
-def eval(
+
+def eval_loss(
     model,
-    metric,
     valid_loader,
+    criterion,
     device,
     pad_id=0
 ):
     with torch.no_grad():
+        total_loss = torch.tensor(0.0).to(device)
+        total_tokens = torch.tensor(0.0).to(device)
+        for input, target in tqdm(valid_loader,
+                                     desc="VAL"):
+            src_ids = input.src_ids.to(device) # [ B , L , Vocab(dim)]
+            tgt_ids = input.tgt_ids.to(device)
 
+            logits = model(
+                src=src_ids,
+                tgt=tgt_ids,
+                pad_id=pad_id,
+                device=device,
+            )
+
+            loss = criterion(
+                logits.reshape(-1, logits.size(-1)),
+                target.reshape(-1)
+            )
+
+            #sempre verificar tokens validos
+            valid_tokens = (target != pad_id).sum().item()
+            valid_loss = loss * valid_tokens #nn.CrossEntropy por padrão retorna a média das loss 
+
+            total_tokens += valid_tokens
+            total_loss   += valid_loss
+
+        avg_loss = valid_loss / valid_tokens
+        ppl = math.exp(avg_loss)
+            
+    return avg_loss, ppl
+
+def eval_bleu(
+    model,
+    valid_loader,
+    device,
+    n_gram,
+    pad_id=0
+):
+
+    metric = BLEUScore(
+        n_gram=n_gram
+    )
+
+    with torch.no_grad():
         for input, target in tqdm(valid_loader,
                                      desc="VAL"):
             src_ids = input.src_ids.to(device) # [ B , L , Vocab(dim)]
@@ -89,8 +139,18 @@ def train(
     valid_loader=None,
     schedule=None,
     warmup_schedule=None,
-    pad_id=0
+    pad_id=0,
+    config=None,
+    bleu_eval=False,
+    n_gram=None
 ):
+
+    # inicializando o wandb
+    wandb.init(
+        project='educational-transformer',
+        name=f'educatioal-transformer-run-{datetime.now(tz=ZoneInfo("America/Sao_Paulo")).strftime('%d/%m/%Y')}',
+        config=config
+    )
 
     best_eval = torch.inf  
     patience_limit = 3
@@ -135,24 +195,45 @@ def train(
                 loss=f'{loss.item():.2f}'
             )
 
+            wandb.log({
+                'train_loss': loss.item()
+            })
+
+
 
         model.eval()
-        val_score = eval(
+        if bleu_eval or (epoch == epochs): #calculo sempre o bleu na útlima epoca
+            if n_gram is None:
+                raise ValueError('bleu_eval=True não é suportado com n_gram=None')
+            bleu_score = eval_bleu(
+                model=model,
+                valid_loader=valid_loader,
+                device=device,
+                n_gram=n_gram,
+                pad_id=pad_id
+            )
+            wandb.log({'bleu': bleu_score})
+        
+        val_score, ppl = eval_loss(
             model=model, 
             metric=metric, 
             valid_loader=valid_loader,
+            criterion=criterion,
             pad_id=pad_id,
             device=device
         )   
         metric.reset()
 
-        if schedule is not None and epoch >= 3: #TODO: remover epocas de warmup hardcoded
-            schedule.step(val_score.item())
-
         print(f'EVAL: {val_score}')
+        wandb.log({
+             'epoch':epoch + 1,
+             'val_loss': val_score,
+             'perplexity': ppl,
+             'lr': optimizer.param_groups[0]['lr']
+        })
 
         # Early Stopping
-        if val_score > best_eval:
+        if val_score < best_eval:
             patience_counter = 0
             best_eval = val_score
         else:
@@ -161,4 +242,5 @@ def train(
                 print(f'EARLY STOPPING! Without improve in the last {patience_limit} epochs.')
                 break
 
+    wandb.finish()
 
